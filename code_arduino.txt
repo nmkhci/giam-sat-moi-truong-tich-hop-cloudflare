@@ -1,0 +1,235 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "DHT.h"
+#include <ArduinoJson.h>
+
+// ================= 1. CẤU HÌNH WIFI & MQTT =================
+const char* ssid          = "mbappe";      
+const char* password      = "********";      
+
+const char* mqtt_server   = "broker.hivemq.com";
+const int   mqtt_port     = 1883;
+
+const char* mqtt_topic_pub = "esp32_khoi71234/sensor/data";  // Topic gửi dữ liệu lên Node-RED
+const char* mqtt_topic_sub = "esp32_khoi71234/control/cmd";   // Topic nhận lệnh từ Node-RED
+
+// ================= 2. ĐỊNH NGHĨA CHÂN CẮM & THÔNG SỐ MQ135 =================
+#define DHTPIN       4       // Data DHT22 nối GPIO 4
+#define DHTTYPE      DHT22
+#define MQ135_PIN    34      // Analog Out MQ135 nối GPIO 34 (ADC1 - Input Only)
+#define RELAY_FAN    26      // IN1 Relay Quạt (Active LOW)
+#define BUZZER_PIN   27      // Chân I/O Còi (Active LOW)
+
+// Thông số hiệu chuẩn MQ135
+#define RZERO        76.63   // Giá trị R0 đã hiệu chuẩn (kOhm)
+#define RL_VALUE     10.0    // Điện trở tải RL trên module MQ135 (10 kOhm)
+
+// ================= 3. KHỞI TẠO ĐỐI TƯỢNG =================
+DHT dht(DHTPIN, DHTTYPE);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+unsigned long lastMsg = 0;
+const long interval = 3000; // Cập nhật dữ liệu mỗi 3 giây
+
+// Trạng thái bật/tắt thiết bị (Mặc định TẮT = HIGH đối với Active LOW)
+int fanState = HIGH;
+int buzzerState = HIGH;
+
+// ================= 4. HÀM TÍNH TOÁN PPM MQ135 (ADC 12-BIT ESP32) =================
+float readMQ135_PPM(float temp, float hum) {
+  // Lấy trung bình 10 mẫu để giảm nhiễu ADC
+  long adcSum = 0;
+  for (int i = 0; i < 10; i++) {
+    adcSum += analogRead(MQ135_PIN);
+    delay(2);
+  }
+  float rawADC = adcSum / 10.0;
+
+  // Kiểm tra ngưỡng an toàn tránh đứt dây/hỏng cảm biến
+  if (rawADC < 50.0 || rawADC >= 4090.0) {
+    return 0.0;
+  }
+
+  // Quy đổi ADC (0 - 4095) ra điện áp Vout (0 - 3.3V)
+  float vout = (rawADC / 4095.0) * 3.3;
+
+  // Tính điện trở cảm biến Rs (Cấp nguồn VCC MQ135 = 5V)
+  float rs = RL_VALUE * (5.0 - vout) / vout;
+
+  // Hệ số bù nhiệt độ & độ ẩm cho MQ135
+  float correctionFactor = 1.0;
+  if (!isnan(temp) && !isnan(hum)) {
+    correctionFactor = 0.97 + (0.003 * temp) - (0.0014 * hum);
+  }
+  float rs_corrected = rs / correctionFactor;
+
+  // Tính tỷ lệ Rs/R0 và quy đổi ra PPM
+  float ratio = rs_corrected / RZERO;
+  float ppm = 116.60206 * pow(ratio, -2.769034);
+
+  // Loại bỏ giá trị nan, inf hoặc âm
+  if (isnan(ppm) || isinf(ppm) || ppm < 0) {
+    return 0.0;
+  }
+
+  return ppm;
+}
+
+// ================= 5. HÀM XỬ LÝ NHẬN LỆNH MQTT =================
+void callback(char* topic, byte* payload, unsigned int length) {
+  String messageTemp;
+  for (int i = 0; i < length; i++) {
+    messageTemp += (char)payload[i];
+  }
+  Serial.print("Nhan lenh MQTT [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(messageTemp);
+
+  // Giải mã JSON nhận từ Node-RED
+  StaticJsonDocument<200> doc;
+  DeserializationError error = deserializeJson(doc, messageTemp);
+
+  if (!error) {
+    // Điều khiển Quạt (Active LOW: 1 = Bật -> xuất LOW, 0 = Tắt -> xuất HIGH)
+    if (doc.containsKey("fan")) {
+      int status = doc["fan"];
+      fanState = (status == 1) ? LOW : HIGH;
+      digitalWrite(RELAY_FAN, fanState);
+    }
+    // Điều khiển Còi (Active LOW)
+    if (doc.containsKey("buzzer")) {
+      int status = doc["buzzer"];
+      buzzerState = (status == 1) ? LOW : HIGH;
+      digitalWrite(BUZZER_PIN, buzzerState);
+    }
+  }
+}
+
+// ================= 6. KẾT NỐI WIFI & MQTT =================
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  Serial.print("Dang ket noi WiFi: ");
+  Serial.println(ssid);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi da ket noi thanh cong!");
+  Serial.print("IP ESP32: ");
+  Serial.println(WiFi.localIP());
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Dang ket noi MQTT Broker...");
+    String clientId = "ESP32Client-" + String(random(0xffff), HEX);
+    
+    if (client.connect(clientId.c_str())) {
+      Serial.println("Thanh cong!");
+      client.subscribe(mqtt_topic_sub);
+    } else {
+      Serial.print("That bai, ma loi rc=");
+      Serial.print(client.state());
+      Serial.println(". Thu lai sau 5 giay...");
+      delay(5000);
+    }
+  }
+}
+
+// ================= 7. SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  // Cấu hình ADC 12-bit (0 - 4095) & Độ suy giảm 11dB (đọc đến 3.3V)
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  // Cấu hình chân Output
+  pinMode(RELAY_FAN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  
+  // Mặc định TẮT Quạt và Còi khi khởi động (Active LOW -> xuất HIGH)
+  digitalWrite(RELAY_FAN, HIGH);
+  digitalWrite(BUZZER_PIN, HIGH);
+
+  // Khởi tạo cảm biến & LCD
+  dht.begin();
+  Wire.begin(21, 22);
+  lcd.init();
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ESP32 System");
+  lcd.setCursor(0, 1);
+  lcd.print("Connecting...");
+
+  setup_wifi();
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+
+  lcd.clear();
+}
+
+// ================= 8. LOOP =================
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+
+  unsigned long now = millis();
+  if (now - lastMsg > interval) {
+    lastMsg = now;
+
+    // Đọc cảm biến DHT22
+    float temp = dht.readTemperature();
+    float hum  = dht.readHumidity();
+
+    // Kiểm tra lỗi DHT22
+    bool dhtError = false;
+    if (isnan(temp) || isnan(hum)) {
+      Serial.println("Loi: Khong doc duoc du lieu tu DHT22!");
+      dhtError = true;
+      temp = 0.0;
+      hum = 0.0;
+    }
+
+    // Đọc cảm biến MQ135
+    float ppm = readMQ135_PPM(temp, hum);
+
+    // Hiển thị lên màn hình LCD
+    if (dhtError) {
+      lcd.setCursor(0, 0);
+      lcd.print("Loi DHT22!      ");
+    } else {
+      lcd.setCursor(0, 0);
+      lcd.print("T:"); lcd.print(temp, 1); lcd.print((char)223); lcd.print("C H:"); lcd.print(hum, 1); lcd.print("% ");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print("CO2: "); lcd.print(ppm, 0); lcd.print(" PPM    ");
+
+    // Đóng gói JSON dạng Số thực (Number) chuẩn cho Node-RED Dashboard
+    StaticJsonDocument<128> doc;
+    doc["temp"] = temp;
+    doc["hum"]  = hum;
+    doc["co2"]  = ppm;
+
+    char jsonBuffer[128];
+    serializeJson(doc, jsonBuffer);
+
+    // Gửi dữ liệu MQTT lên Node-RED
+    client.publish(mqtt_topic_pub, jsonBuffer);
+
+    Serial.print("Data MQTT Gui Di: ");
+    Serial.println(jsonBuffer);
+  }
+}

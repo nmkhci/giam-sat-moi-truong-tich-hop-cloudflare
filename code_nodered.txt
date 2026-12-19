@@ -1,0 +1,391 @@
+[
+    {
+        "id": "flow_esp32_influxdb",
+        "type": "tab",
+        "label": "ESP32 - InfluxDB & Dashboard",
+        "disabled": false,
+        "info": "Luồng nhận dữ liệu từ ESP32, hiển thị Dashboard, lưu InfluxDB và điều khiển Quạt, Còi."
+    },
+    {
+        "id": "mqtt_in_esp32",
+        "type": "mqtt in",
+        "z": "flow_esp32_influxdb",
+        "name": "Nhan Data ESP32",
+        "topic": "esp32_khoi71234/sensor/data",
+        "qos": "0",
+        "datatype": "json",
+        "broker": "hivemq_broker",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 150,
+        "y": 200,
+        "wires": [
+            [
+                "fn_prepare_influx",
+                "fn_split_dashboard"
+            ]
+        ]
+    },
+    {
+        "id": "fn_prepare_influx",
+        "type": "function",
+        "z": "flow_esp32_influxdb",
+        "name": "Chuẩn hóa cho InfluxDB",
+        "func": "// Ép kiểu số an toàn và gán giá trị mặc định nếu bị undefined/null\nvar temp = parseFloat(msg.payload.temp) || 0;\nvar hum  = parseFloat(msg.payload.hum)  || 0;\nvar co2  = parseFloat(msg.payload.co2)  || 0;\n\nmsg.payload = [\n    {\n        temp: temp,\n        hum: hum,\n        co2: co2\n    },\n    {\n        device: \"ESP32_WROOM\"\n    }\n];\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 430,
+        "y": 140,
+        "wires": [
+            [
+                "influxdb_out_node"
+            ]
+        ]
+    },
+    {
+        "id": "fn_split_dashboard",
+        "type": "function",
+        "z": "flow_esp32_influxdb",
+        "name": "Tách biến Dashboard",
+        "func": "var tempMsg = { payload: Number(msg.payload.temp) };\nvar humMsg = { payload: Number(msg.payload.hum) };\nvar co2Msg = { payload: Number(msg.payload.co2) };\n\nreturn [tempMsg, humMsg, co2Msg];",
+        "outputs": 3,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 420,
+        "y": 260,
+        "wires": [
+            [
+                "gauge_temp",
+                "chart_history"
+            ],
+            [
+                "gauge_hum",
+                "chart_history"
+            ],
+            [
+                "gauge_co2",
+                "chart_history"
+            ]
+        ]
+    },
+    {
+        "id": "gauge_temp",
+        "type": "ui_gauge",
+        "z": "flow_esp32_influxdb",
+        "name": "Nhiệt độ",
+        "group": "ui_group_env",
+        "order": 1,
+        "width": 0,
+        "height": 0,
+        "gtype": "gage",
+        "title": "Nhiệt độ (°C)",
+        "label": "°C",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "50",
+        "colors": [
+            "#00b5ad",
+            "#e65100",
+            "#ca3c3c"
+        ],
+        "seg1": "28",
+        "seg2": "35",
+        "x": 660,
+        "y": 220,
+        "wires": []
+    },
+    {
+        "id": "gauge_hum",
+        "type": "ui_gauge",
+        "z": "flow_esp32_influxdb",
+        "name": "Độ ẩm",
+        "group": "ui_group_env",
+        "order": 2,
+        "width": 0,
+        "height": 0,
+        "gtype": "gage",
+        "title": "Độ ẩm (%)",
+        "label": "%",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "100",
+        "colors": [
+            "#2196f3",
+            "#4caf50",
+            "#ff9800"
+        ],
+        "seg1": "40",
+        "seg2": "70",
+        "x": 650,
+        "y": 260,
+        "wires": []
+    },
+    {
+        "id": "gauge_co2",
+        "type": "ui_gauge",
+        "z": "flow_esp32_influxdb",
+        "name": "MQ135 (PPM)",
+        "group": "ui_group_env",
+        "order": 3,
+        "width": 0,
+        "height": 0,
+        "gtype": "gage",
+        "title": "Nồng độ Khí (PPM)",
+        "label": "PPM",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "1000",
+        "colors": [
+            "#4caf50",
+            "#ff9800",
+            "#f44336"
+        ],
+        "seg1": "400",
+        "seg2": "700",
+        "x": 670,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "chart_history",
+        "type": "ui_chart",
+        "z": "flow_esp32_influxdb",
+        "name": "Biểu đồ Thời gian thực",
+        "group": "ui_group_env",
+        "order": 4,
+        "width": "12",
+        "height": "6",
+        "label": "Lịch sử cảm biến",
+        "chartType": "line",
+        "legend": "true",
+        "xformat": "HH:mm:ss",
+        "interpolate": "linear",
+        "nodata": "",
+        "dot": false,
+        "ymin": "",
+        "ymax": "",
+        "removeOlder": 1,
+        "removeOlderPoints": "",
+        "removeOlderUnit": "3600",
+        "cutout": 0,
+        "useOneColor": false,
+        "useUTC": false,
+        "colors": [
+            "#1f77b4",
+            "#aec7e8",
+            "#ff7f0e",
+            "#2ca02c",
+            "#98df8a",
+            "#d62728",
+            "#ff9896",
+            "#9467bd",
+            "#c5b0d5"
+        ],
+        "outputs": 1,
+        "useDifferentColor": false,
+        "x": 690,
+        "y": 360,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "influxdb_out_node",
+        "type": "influxdb out",
+        "z": "flow_esp32_influxdb",
+        "influxdb": "influxdb_config",
+        "name": "Lưu InfluxDB",
+        "measurement": "environment_sensors",
+        "precision": "",
+        "retentionPolicy": "",
+        "database": "database",
+        "precisionV18FluxV20": "s",
+        "retentionPolicyV18Flux": "",
+        "org": "tlu_nmk",
+        "bucket": "IoT_Sensor",
+        "x": 670,
+        "y": 140,
+        "wires": []
+    },
+    {
+        "id": "ui_switch_fan_new",
+        "type": "ui_switch",
+        "z": "flow_esp32_influxdb",
+        "name": "Công tắc Quạt",
+        "label": "Điều khiển Quạt",
+        "tooltip": "",
+        "group": "ui_group_control",
+        "order": 1,
+        "width": 0,
+        "height": 0,
+        "passthru": true,
+        "decouple": "false",
+        "topic": "fan",
+        "topicType": "str",
+        "style": "",
+        "onvalue": "1",
+        "onvalueType": "num",
+        "onicon": "",
+        "oncolor": "",
+        "offvalue": "0",
+        "offvalueType": "num",
+        "officon": "",
+        "offcolor": "",
+        "animate": false,
+        "className": "",
+        "x": 300,
+        "y": 440,
+        "wires": [
+            [
+                "fn_format_cmd"
+            ]
+        ]
+    },
+    {
+        "id": "ui_switch_buzzer_new",
+        "type": "ui_switch",
+        "z": "flow_esp32_influxdb",
+        "name": "Công tắc Còi",
+        "label": "Bật/Tắt Còi báo động",
+        "tooltip": "",
+        "group": "ui_group_control",
+        "order": 2,
+        "width": 0,
+        "height": 0,
+        "passthru": true,
+        "decouple": "false",
+        "topic": "buzzer",
+        "topicType": "str",
+        "style": "",
+        "onvalue": "1",
+        "onvalueType": "num",
+        "onicon": "",
+        "oncolor": "",
+        "offvalue": "0",
+        "offvalueType": "num",
+        "officon": "",
+        "offcolor": "",
+        "animate": false,
+        "className": "",
+        "x": 300,
+        "y": 500,
+        "wires": [
+            [
+                "fn_format_cmd"
+            ]
+        ]
+    },
+    {
+        "id": "fn_format_cmd",
+        "type": "function",
+        "z": "flow_esp32_influxdb",
+        "name": "Đóng gói JSON Lệnh",
+        "func": "var cmd = {};\ncmd[msg.topic] = msg.payload;\nmsg.payload = cmd;\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 540,
+        "y": 470,
+        "wires": [
+            [
+                "mqtt_out_cmd_new"
+            ]
+        ]
+    },
+    {
+        "id": "mqtt_out_cmd_new",
+        "type": "mqtt out",
+        "z": "flow_esp32_influxdb",
+        "name": "Gửi lệnh ESP32",
+        "topic": "esp32_khoi71234/control/cmd",
+        "qos": "0",
+        "retain": "false",
+        "respTopic": "",
+        "contentType": "",
+        "userProps": "",
+        "correl": "",
+        "expiry": "",
+        "broker": "hivemq_broker",
+        "x": 780,
+        "y": 470,
+        "wires": []
+    },
+    {
+        "id": "hivemq_broker",
+        "type": "mqtt-broker",
+        "name": "HiveMQ Broker",
+        "broker": "broker.hivemq.com",
+        "port": "1883",
+        "clientid": "",
+        "autoConnect": true,
+        "usetls": false,
+        "protocolVersion": "4",
+        "keepalive": "60",
+        "cleansession": true
+    },
+    {
+        "id": "ui_group_env",
+        "type": "ui_group",
+        "name": "Giám sát Môi trường",
+        "tab": "ui_tab_main",
+        "order": 1,
+        "disp": true,
+        "width": "12",
+        "collapse": false
+    },
+    {
+        "id": "influxdb_config",
+        "type": "influxdb",
+        "hostname": "127.0.0.1",
+        "port": "8086",
+        "protocol": "http",
+        "database": "IoT_Sensor",
+        "name": "Local InfluxDB v2",
+        "usetls": false,
+        "tls": "",
+        "influxdbVersion": "2.0",
+        "url": "http://localhost:8086",
+        "timeout": "10",
+        "rejectUnauthorized": true
+    },
+    {
+        "id": "ui_group_control",
+        "type": "ui_group",
+        "name": "Điều khiển Thiết bị",
+        "tab": "ui_tab_main",
+        "order": 2,
+        "disp": true,
+        "width": "6",
+        "collapse": false
+    },
+    {
+        "id": "ui_tab_main",
+        "type": "ui_tab",
+        "name": "Giám sát IoT",
+        "icon": "dashboard",
+        "order": 1,
+        "disabled": false,
+        "hidden": false
+    },
+    {
+        "id": "6848fe6a5e6d45e7",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-dashboard": "3.6.6",
+            "node-red-contrib-influxdb": "0.7.0"
+        }
+    }
+]
