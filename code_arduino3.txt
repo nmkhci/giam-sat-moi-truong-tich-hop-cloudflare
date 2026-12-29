@@ -1,0 +1,249 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "DHT.h"
+#include <ArduinoJson.h>
+
+// ================= 1. CẤU HÌNH WIFI & MQTT =================
+const char* ssid          = "mbappe";      
+const char* password      = "77777777";      
+
+const char* mqtt_server   = "broker.hivemq.com";
+const int   mqtt_port     = 1883;
+
+const char* mqtt_topic_pub = "esp32_khoi71234/sensor/data";  // Topic gửi dữ liệu lên Node-RED
+const char* mqtt_topic_sub = "esp32_khoi71234/control/cmd";   // Topic nhận lệnh từ Node-RED
+
+// ================= 2. ĐỊNH NGHĨA CHÂN CẮM & NGƯỠNG CẢNH BÁO =================
+#define DHTPIN       4       // Data DHT22 nối GPIO 4
+#define DHTTYPE      DHT22
+#define MQ135_PIN    34      // Analog Out MQ135 nối GPIO 34 (ADC1 - Input Only)
+#define RELAY_FAN    26     
+#define BUZZER_PIN   27      
+
+// Ngưỡng cảnh báo tự động
+const float TEMP_THRESHOLD = 35.0;  // Nhiệt độ (°C)
+const float HUM_THRESHOLD  = 80.0;  // Độ ẩm (%)
+const float GAS_THRESHOLD  = 80.0; // Khí ga / CO2 (PPM)
+
+// Thông số hiệu chuẩn MQ135
+#define RZERO        76.63   // Giá trị R0 đã hiệu chuẩn (kOhm)
+#define RL_VALUE     10.0    // Điện trở tải RL trên module MQ135 (10 kOhm)
+
+// ================= 3. KHỞI TẠO ĐỐI TƯỢNG =================
+DHT dht(DHTPIN, DHTTYPE);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+unsigned long lastMsg = 0;
+const long interval = 3000; // Cập nhật dữ liệu mỗi 3 giây
+
+// Trạng thái bật/tắt thiết bị
+int fanState = LOW;
+int buzzerState = LOW;
+
+// Cờ ghi đè điều khiển thủ công từ MQTT (để không bị vòng lặp tự động tắt ngay)
+bool manualFanOverride = false;
+bool manualBuzzerOverride = false;
+
+// ================= 4. HÀM TÍNH TOÁN PPM MQ135 (ADC 12-BIT ESP32) =================
+float readMQ135_PPM(float temp, float hum) {
+  long adcSum = 0;
+  for (int i = 0; i < 10; i++) {
+    adcSum += analogRead(MQ135_PIN);
+    delay(2);
+  }
+  float rawADC = adcSum / 10.0;
+
+  if (rawADC < 50.0 || rawADC >= 4090.0) {
+    return 0.0;
+  }
+
+  float vout = (rawADC / 4095.0) * 3.3;
+  float rs = RL_VALUE * (5.0 - vout) / vout;
+
+  float correctionFactor = 1.0;
+  if (!isnan(temp) && !isnan(hum)) {
+    correctionFactor = 0.97 + (0.003 * temp) - (0.0014 * hum);
+  }
+  float rs_corrected = rs / correctionFactor;
+
+  float ratio = rs_corrected / RZERO;
+  float ppm = 116.60206 * pow(ratio, -2.769034);
+
+  if (isnan(ppm) || isinf(ppm) || ppm < 0) {
+    return 0.0;
+  }
+
+  return ppm;
+}
+
+// ================= 5. HÀM XỬ LÝ NHẬN LỆNH MQTT =================
+void callback(char* topic, byte* payload, unsigned int length) {
+  String messageTemp;
+  for (int i = 0; i < length; i++) {
+    messageTemp += (char)payload[i];
+  }
+  Serial.print("Nhan lenh MQTT [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(messageTemp);
+
+  StaticJsonDocument<200> doc;
+  DeserializationError error = deserializeJson(doc, messageTemp);
+
+  if (!error) {
+    // Điều khiển Quạt thủ công
+    if (doc.containsKey("fan")) {
+      int status = doc["fan"];
+      fanState = (status == 1) ? HIGH : LOW;
+      manualFanOverride = (status == 1); // Nếu bật tay thì giữ trạng thái
+      digitalWrite(RELAY_FAN, fanState);
+    }
+    // Điều khiển Còi thủ công
+    if (doc.containsKey("buzzer")) {
+      int status = doc["buzzer"];
+      buzzerState = (status == 1) ? HIGH : LOW;
+      manualBuzzerOverride = (status == 1); // Nếu bật tay thì giữ trạng thái
+      digitalWrite(BUZZER_PIN, buzzerState);
+    }
+  }
+}
+
+// ================= 6. KẾT NỐI WIFI & MQTT =================
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  Serial.print("Dang ket noi WiFi: ");
+  Serial.println(ssid);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi da ket noi thanh cong!");
+  Serial.print("IP ESP32: ");
+  Serial.println(WiFi.localIP());
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Dang ket noi MQTT Broker...");
+    String clientId = "ESP32Client-" + String(random(0xffff), HEX);
+    
+    if (client.connect(clientId.c_str())) {
+      Serial.println("Thanh cong!");
+      client.subscribe(mqtt_topic_sub);
+    } else {
+      Serial.print("That bai, ma loi rc=");
+      Serial.print(client.state());
+      Serial.println(". Thu lai sau 5 giay...");
+      delay(5000);
+    }
+  }
+}
+
+// ================= 7. SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  pinMode(RELAY_FAN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  
+  digitalWrite(RELAY_FAN, LOW);
+  digitalWrite(BUZZER_PIN, LOW); 
+
+  dht.begin();
+  Wire.begin(21, 22);
+  lcd.init();
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ESP32 System");
+  lcd.setCursor(0, 1);
+  lcd.print("Connecting...");
+
+  setup_wifi();
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+
+  lcd.clear();
+}
+
+// ================= 8. LOOP =================
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+
+  unsigned long now = millis();
+  if (now - lastMsg > interval) {
+    lastMsg = now;
+
+    // Đọc cảm biến DHT22
+    float temp = dht.readTemperature();
+    float hum  = dht.readHumidity();
+
+    bool dhtError = false;
+    if (isnan(temp) || isnan(hum)) {
+      Serial.println("Loi: Khong doc duoc du lieu tu DHT22!");
+      dhtError = true;
+      temp = 0.0;
+      hum = 0.0;
+    }
+
+    // Đọc cảm biến MQ135
+    float ppm = readMQ135_PPM(temp, hum);
+
+    // ================= XỬ LÝ TỰ ĐỘNG BẬT/TẮT CÒI & QUẠT =================
+    // 1. Điều kiện bật còi: Nhiệt độ > 35 HOẶC Độ ẩm > 80 HOẶC Khí ga > 800
+    bool alarmBuzzer = ((!dhtError && (temp > TEMP_THRESHOLD || hum > HUM_THRESHOLD)) || (ppm > GAS_THRESHOLD));
+    
+    // 2. Điều kiện bật quạt: Khí ga > 800
+    bool alarmFan = (ppm > GAS_THRESHOLD);
+
+    // Cập nhật trạng thái Còi (bật nếu vượt ngưỡng hoặc đang bật tay từ MQTT)
+    buzzerState = (alarmBuzzer || manualBuzzerOverride) ? HIGH : LOW;
+    digitalWrite(BUZZER_PIN, buzzerState);
+
+    // Cập nhật trạng thái Quạt (bật nếu vượt ngưỡng khí ga hoặc đang bật tay từ MQTT)
+    fanState = (alarmFan || manualFanOverride) ? HIGH : LOW;
+    digitalWrite(RELAY_FAN, fanState);
+    // =====================================================================
+
+    // Hiển thị lên màn hình LCD
+    if (dhtError) {
+      lcd.setCursor(0, 0);
+      lcd.print("Loi DHT22!      ");
+    } else {
+      lcd.setCursor(0, 0);
+      lcd.print("T:"); lcd.print(temp, 1); lcd.print((char)223); lcd.print("C H:"); lcd.print(hum, 1); lcd.print("% ");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print("CO2: "); lcd.print(ppm, 0); lcd.print(" PPM    ");
+
+    // Đóng gói JSON gửi lên Node-RED
+    StaticJsonDocument<192> doc;
+    doc["temp"]   = temp;
+    doc["hum"]    = hum;
+    doc["co2"]    = ppm;
+    doc["fan"]    = (fanState == HIGH) ? 1 : 0;
+    doc["buzzer"] = (buzzerState == HIGH) ? 1 : 0;
+
+    char jsonBuffer[192];
+    serializeJson(doc, jsonBuffer);
+
+    client.publish(mqtt_topic_pub, jsonBuffer);
+
+    Serial.print("Data MQTT Gui Di: ");
+    Serial.println(jsonBuffer);
+  }
+}
